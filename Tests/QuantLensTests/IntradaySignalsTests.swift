@@ -208,26 +208,6 @@ final class IntradaySignalsTests: XCTestCase {
 
     // MARK: 买卖点记录
 
-    func testTradePointFromSignalDirection() {
-        let buy = TradingSignal(kind: .buy, score: 70, title: "t", reasons: ["放量突破"],
-                                price: 10.5, date: Fixtures.baseDate, period: .day)
-        let bp = TradePoint.from(signal: buy)
-        XCTAssertEqual(bp.direction, .buy)
-        XCTAssertEqual(bp.kindLabel, "买入机会")
-        XCTAssertEqual(bp.source, .daily)
-        XCTAssertEqual(bp.reason, "放量突破")
-
-        let dist = TradingSignal(kind: .distribute, score: 80, title: "t", reasons: ["资金流出"],
-                                 price: 10.5, date: Fixtures.baseDate, period: .day)
-        XCTAssertEqual(TradePoint.from(signal: dist).direction, .sell)
-
-        let acc = TradingSignal(kind: .accumulate, score: 60, title: "t", reasons: [],
-                                price: 10.5, date: Fixtures.baseDate, period: .day)
-        let ap = TradePoint.from(signal: acc)
-        XCTAssertEqual(ap.direction, .buy)
-        XCTAssertEqual(ap.reason, "t")  // 无理由时退回标题
-    }
-
     func testTradePointFromTrigger() {
         let trigger = IntradayTrigger(kind: .dipToAverage, direction: .buy, price: 10.05,
                                       time: Fixtures.baseDate, index: 5, strength: 73,
@@ -239,38 +219,132 @@ final class IntradaySignalsTests: XCTestCase {
         XCTAssertEqual(p.score, 73)
     }
 
-    func testDailyPointsDedupesMarkerOverSignal() {
+    func testDailyPointsFromEngineOnly() {
+        // 旧评分穿越标记已废弃：dailyPoints 只转译新引擎买卖点，
+        // 引擎无输出时返回空，不回落旧标记。
         let ctx = Fixtures.context(candles: Fixtures.sideways(count: 20))
-        let d1 = Fixtures.date(days: 10)
-        let d0 = Fixtures.date(days: 5)
-        let signal = TradingSignal(kind: .buy, score: 60, title: "s", reasons: ["信号"],
-                                   price: 10, date: d1, period: .day)
-        let marker = TradingSignal(kind: .buy, score: 75, title: "m", reasons: ["标记"],
-                                   price: 10, date: d1, period: .day)
-        let old = TradingSignal(kind: .risk, score: 70, title: "o", reasons: ["旧"],
-                                price: 10, date: d0, period: .day)
-        let analysis = Analysis(context: ctx, signals: [signal], markers: [marker, old],
-                                summary: "", eval: BarEvaluation())
-        let points = TradePoint.dailyPoints(from: analysis)
-        XCTAssertEqual(points.count, 2)
-        XCTAssertEqual(points[0].score, 75)  // 同类同时刻只保留标记
-        XCTAssertEqual(points[0].date, d1)
-        XCTAssertEqual(points[1].date, d0)
-        XCTAssertEqual(points[1].direction, .sell)
+        let empty = Analysis(context: ctx, signals: [], summary: "", eval: BarEvaluation())
+        XCTAssertTrue(TradePoint.dailyPoints(from: empty).isEmpty)
+
+        var points: [TradePointSignal] = []
+        for i in 0..<8 {
+            points.append(TradePointSignal(
+                kind: .rangeBreakout, index: i, date: Fixtures.date(days: i),
+                price: 10, strength: 70, reason: "r", stopLoss: 9.5, target: 10.8, atr: 0.2))
+        }
+        var analysis = Analysis(context: ctx, signals: [], summary: "", eval: BarEvaluation())
+        analysis.tradePoints = points
+        let daily = TradePoint.dailyPoints(from: analysis)
+        XCTAssertEqual(daily.count, 6)
+        XCTAssertEqual(daily[0].date, Fixtures.date(days: 7))
+        XCTAssertEqual(daily[5].date, Fixtures.date(days: 2))
+        XCTAssertEqual(daily[0].stopLoss, 9.5)
     }
 
-    func testDailyPointsLimitAndOrder() {
-        let ctx = Fixtures.context(candles: Fixtures.sideways(count: 20))
-        let markers = (0..<8).map { i in
-            TradingSignal(kind: .buy, score: 70, title: "m", reasons: ["r"],
-                          price: 10, date: Fixtures.date(days: i), period: .day)
+    // MARK: ORB 隔夜版
+
+    /// 构造指定时钟的分时数据：rows 为 (分钟偏移自 9:30, 价格, 均价, 量)。
+    private func orbData(_ rows: [(offset: Int, price: Double, avg: Double, volume: Double)],
+                         prevClose: Double = 10.0) -> IntradayData {
+        let open = Fixtures.dateInZone("2026-11-17 09:30", timeZoneID: "Asia/Shanghai")
+        var points: [IntradayPoint] = []
+        for row in rows {
+            let time = open.addingTimeInterval(TimeInterval(row.offset) * 60)
+            points.append(IntradayPoint(time: time, price: row.price, avgPrice: row.avg,
+                                        volume: row.volume, cumVolume: 0, cumAmount: 0))
         }
-        let analysis = Analysis(context: ctx, signals: [], markers: markers,
-                                summary: "", eval: BarEvaluation())
-        let points = TradePoint.dailyPoints(from: analysis)
-        XCTAssertEqual(points.count, 6)
-        XCTAssertEqual(points[0].date, Fixtures.date(days: 7))
-        XCTAssertEqual(points[5].date, Fixtures.date(days: 2))
+        let prices = points.map(\.price)
+        return IntradayData(security: Fixtures.security, previousClose: prevClose,
+                            points: points, dayHigh: prices.max() ?? 0,
+                            dayLow: prices.min() ?? 0, updatedAt: open)
+    }
+
+    /// 开盘区间 9:30–9:59：价格在 10.00–10.10 之间，均价 10.05，量 1000。
+    private func orbRangeRows(high: Double = 10.10, low: Double = 10.00)
+        -> [(offset: Int, price: Double, avg: Double, volume: Double)] {
+        var rows: [(offset: Int, price: Double, avg: Double, volume: Double)] = []
+        for i in 0..<30 {
+            let price = i % 2 == 0 ? low : high
+            rows.append((offset: i, price: price, avg: 10.05, volume: 1000))
+        }
+        return rows
+    }
+
+    private func hasORB(_ triggers: [IntradayTrigger]) -> Bool {
+        for t in triggers where t.kind == .orbBreakout { return true }
+        return false
+    }
+
+    func testORBTrigger() {
+        var rows = orbRangeRows()
+        // 10:00–10:04 连续站上区间高点 10.10，放量 3 倍，在均价线上方
+        for i in 30..<35 {
+            rows.append((offset: i, price: 10.15, avg: 10.06, volume: 3000))
+        }
+        let triggers = IntradaySignals.evaluate(intraday: orbData(rows))
+        XCTAssertTrue(hasORB(triggers))
+        for t in triggers where t.kind == .orbBreakout {
+            XCTAssertEqual(t.direction, .buy)
+            XCTAssertTrue(t.reason.contains("T+1"))
+        }
+    }
+
+    func testORBFilters() {
+        // 量能不足：突破段量与区间相同，量比约 1
+        var lowVol = orbRangeRows()
+        for i in 30..<35 {
+            lowVol.append((offset: i, price: 10.15, avg: 10.06, volume: 1000))
+        }
+        XCTAssertFalse(hasORB(IntradaySignals.evaluate(intraday: orbData(lowVol))))
+
+        // 均价线下方：价格站上区间但低于 VWAP
+        var belowVWAP = orbRangeRows()
+        for i in 30..<35 {
+            belowVWAP.append((offset: i, price: 10.15, avg: 10.20, volume: 3000))
+        }
+        XCTAssertFalse(hasORB(IntradaySignals.evaluate(intraday: orbData(belowVWAP))))
+
+        // 11:00 后不新开：横盘到 11:00 再突破
+        var late = orbRangeRows()
+        for i in 30..<90 {
+            late.append((offset: i, price: 10.05, avg: 10.05, volume: 1000))
+        }
+        for i in 90..<95 {
+            late.append((offset: i, price: 10.15, avg: 10.06, volume: 3000))
+        }
+        XCTAssertFalse(hasORB(IntradaySignals.evaluate(intraday: orbData(late))))
+
+        // 第二次突破不报：站稳后跌回区间，再突破
+        var second = orbRangeRows()
+        for i in 30..<35 {
+            second.append((offset: i, price: 10.15, avg: 10.06, volume: 3000))
+        }
+        for i in 35..<40 {
+            second.append((offset: i, price: 10.05, avg: 10.06, volume: 1000))
+        }
+        for i in 40..<45 {
+            second.append((offset: i, price: 10.16, avg: 10.07, volume: 3000))
+        }
+        XCTAssertFalse(hasORB(IntradaySignals.evaluate(intraday: orbData(second))))
+    }
+
+    func testORBRangeWidthFilter() {
+        // 区间过宽（10.00–10.50，占价比约 4.9%）：无 ATR 时跳过
+        var wide = orbRangeRows(high: 10.50, low: 10.00)
+        for i in 30..<35 {
+            wide.append((offset: i, price: 10.55, avg: 10.30, volume: 3000))
+        }
+        XCTAssertFalse(hasORB(IntradaySignals.evaluate(intraday: orbData(wide))))
+        // 给日线 ATR 0.5：区间宽 0.5 在 0.3~1.5×ATR 内，触发
+        let withATR = IntradaySignals.evaluate(intraday: orbData(wide), dailyATR: 0.5)
+        XCTAssertTrue(hasORB(withATR))
+
+        // 区间过窄（10.00–10.02，占价比约 0.2%）：跳过
+        var narrow = orbRangeRows(high: 10.02, low: 10.00)
+        for i in 30..<35 {
+            narrow.append((offset: i, price: 10.06, avg: 10.02, volume: 3000))
+        }
+        XCTAssertFalse(hasORB(IntradaySignals.evaluate(intraday: orbData(narrow))))
     }
 
     // MARK: 榜单条目

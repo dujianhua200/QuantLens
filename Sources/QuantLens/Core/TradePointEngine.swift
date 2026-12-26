@@ -12,6 +12,68 @@ enum TradePointFamily: String, Hashable {
     case meanReversion  // 均值回归：B7
     case reversal       // 反包：B6
     case distribution   // 派发：S2/S3
+
+    /// 汇合度封顶权重（同日同向独立家族求和，总和 ≤100）。
+    ///
+    /// 买向：trend 35 + momentum 25 + pullback 15 + reversal 10
+    /// + meanReversion 10 = 95（meanReversion 仅震荡制度计入，见 fuse）。
+    /// 卖向单独计：trend（S1）35 + distribution（S2/S3）35 = 70。
+    /// 这是汇合度（confluence），不是胜率、不是收益承诺，
+    /// 未做样本外校准前不代表盈利概率。
+    var confluenceWeight: Double {
+        switch self {
+        case .trend: return 35
+        case .momentum: return 25
+        case .pullback: return 15
+        case .reversal: return 10
+        case .meanReversion: return 10
+        case .distribution: return 35
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .trend: return "趋势"
+        case .momentum: return "动量"
+        case .pullback: return "回踩"
+        case .meanReversion: return "均值回归"
+        case .reversal: return "反包"
+        case .distribution: return "派发"
+        }
+    }
+}
+
+/// 市场制度三档：门控只能拦截或缩仓，永远不产生买入信号。
+enum MarketRegime: String, Hashable {
+    case green = "GREEN"
+    case amber = "AMBER"
+    case red = "RED"
+
+    var label: String {
+        switch self {
+        case .green: return "GREEN 正常"
+        case .amber: return "AMBER 谨慎"
+        case .red: return "RED 退潮"
+        }
+    }
+
+    /// 标"强"所需的汇合度门槛。RED 只观察，门槛设为不可达的 101。
+    var strongThreshold: Double {
+        switch self {
+        case .green: return 60
+        case .amber: return 75
+        case .red: return 101
+        }
+    }
+
+    /// 仓位观察口径的缩放：AMBER 减半，RED 不计算仓位。
+    var positionScale: Double {
+        switch self {
+        case .green: return 1.0
+        case .amber: return 0.5
+        case .red: return 0
+        }
+    }
 }
 
 /// 显式买卖点形态。B1~B7 为买点，S1~S3 为卖点。
@@ -122,7 +184,11 @@ struct TradePointSignal: Identifiable, Hashable {
     /// 目标价（下一压力/支撑位或 R 倍数）
     var target: Double
     var atr: Double
-    /// ≥2 个独立信号族同日触发（B6 永不标强）
+    /// 同日同向独立家族封顶权重之和 0~100：汇合度，不是胜率
+    var confluenceScore: Double = 0
+    /// 融合时所处的市场制度（当前快照口径，与门控否决同一语义）
+    var regime: MarketRegime = .green
+    /// ≥2 个独立信号族同日触发且汇合度过制度门槛（B6 永不标强）
     var isStrong: Bool = false
     /// 环境门控否决：仅观察，不计入"强"
     var isVetoed: Bool = false
@@ -149,20 +215,43 @@ enum IndexTrendState: String, Hashable {
     case unknown = "指数未知"
 }
 
-/// 环境门控输入。两道门都确认恶化时才否决买点；任一数据缺失即放行。
+/// 环境门控输入：指数趋势 + 市场宽度 + 情绪相位 → GREEN/AMBER/RED 三档制度。
+///
+/// 判定（数据缺失不得误拦，未知一律按放行处理）：
+/// - RED：指数走弱且宽度恶化（样本 ≥20 只、上涨占比 <30%），沿用旧二值否决条件
+///   → 买点只观察（isVetoed），卖点永不否决。
+/// - AMBER：任一偏弱——指数走弱，或宽度上涨占比 <45%（样本 ≥20 只），
+///   或情绪相位为退潮/冰点 → 强信号门槛 75 分、仓位提示减半。
+/// - GREEN：其余（含全部数据缺失）→ 强信号门槛 60 分。
 struct TradePointGates {
     var indexTrend: IndexTrendState = .unknown
     var breadth: MarketBreadth?
+    /// 情绪相位（EmotionEngine 快照）；缺失时不参与判定
+    var emotionPhase: EmotionPhase?
+    /// 指数震荡制度近似：指数 ADX(14) < 25。供均值回归家族计分参考，
+    /// 只是近似口径，不假装精确（单票 B7 自带 ADX<25 门控，见 fuse）。
+    var rangingRegime: Bool = false
 
     static let unknown = TradePointGates()
 
-    /// 否决条件（保守）：指数收盘在下行 MA20 之下，且宽度样本 ≥20 只、上涨占比 <30%。
-    /// 卖点永不被否决（弱市中的卖出信号本身就是风险提示）。
-    var vetoBuys: Bool {
-        guard indexTrend == .bearish else { return false }
-        guard let b = breadth, b.total >= 20 else { return false }
-        return b.advanceRatio < 0.30
+    /// 宽度是否可信（样本 ≥20 只）；不可信时宽度不参与任何判定。
+    private var breadthUsable: MarketBreadth? {
+        guard let b = breadth, b.total >= 20 else { return nil }
+        return b
     }
+
+    var regime: MarketRegime {
+        if indexTrend == .bearish, let b = breadthUsable, b.advanceRatio < 0.30 {
+            return .red
+        }
+        if indexTrend == .bearish { return .amber }
+        if let b = breadthUsable, b.advanceRatio < 0.45 { return .amber }
+        if let phase = emotionPhase, phase == .ebb || phase == .ice { return .amber }
+        return .green
+    }
+
+    /// 否决买点 = RED 制度。卖点永不被否决（弱市中的卖出信号本身就是风险提示）。
+    var vetoBuys: Bool { regime == .red }
 }
 
 // MARK: - 引擎专用特征
@@ -683,8 +772,9 @@ enum TradePointEngine {
 
     /// 对 [from, count) 逐根评估全部检测器，返回融合后的买卖点与逐根恐惧/贪婪信号。
     ///
-    /// 融合规则：同族 5 根内冷却去重（只留强度最高的一条）；同一根 ≥2 个独立族
-    /// 触发则标"强"（B6 除外）；环境门控只否决买点、不加分。
+    /// 融合规则：同族 5 根内冷却去重（只留强度最高的一条）；同日同向独立家族
+    /// 封顶权重求和为汇合度，≥2 家族且过制度门槛才标"强"（B6 除外）；
+    /// 制度门控只拦截/缩仓、不产生信号（见 fuse 与 TradePointGates）。
     static func evaluateAll(ctx: MarketContext,
                             from: Int,
                             limitUp: Double,
@@ -717,7 +807,15 @@ enum TradePointEngine {
         return (fused, fearHistory)
     }
 
-    /// 融合（纯函数，可单测）：同族 5 根冷却去重 → 同日多族共振标"强" → 门控否决买点。
+    /// 融合（纯函数，可单测）：同族 5 根冷却去重 → 同日同向汇合度封顶计分
+    /// → 按制度门槛标"强" → RED 否决买点、AMBER 备注减半。
+    ///
+    /// 汇合度：同一根 K 线、同一方向的独立家族封顶权重求和（权重见
+    /// `TradePointFamily.confluenceWeight`，买向总和 95、卖向 70）。
+    /// meanReversion 家族仅在震荡制度计入：制度震荡（指数 ADX<25 近似）
+    /// 或当日 B7 自身证据 ADX<25（B7 触发本身已过 ADX 门控）任一成立即可。
+    /// 标"强"须同时满足：≥2 个计分家族、汇合度 ≥ 制度门槛（GREEN 60 /
+    /// AMBER 75 / RED 不可达）、非 B6、未被否决。汇合度不是胜率。
     static func fuse(_ raw: [TradePointSignal], gates: TradePointGates) -> [TradePointSignal] {
         // 同族冷却去重：按（下标升序、强度降序）遍历，同族 5 根内只留第一条
         var sorted = raw
@@ -733,23 +831,48 @@ enum TradePointEngine {
             deduped.append(p)
         }
 
-        // 同日多族共振标"强"（B6 除外）
-        var familiesByIndex: [Int: Set<TradePointFamily>] = [:]
-        for p in deduped {
-            var set = familiesByIndex[p.index] ?? Set<TradePointFamily>()
-            set.insert(p.family)
-            familiesByIndex[p.index] = set
+        // 同日同向家族集合（买/卖分开计，互不印证）
+        struct DayDirection: Hashable {
+            var index: Int
+            var direction: TradeDirection
         }
+        var familiesByDay: [DayDirection: Set<TradePointFamily>] = [:]
+        var rangingByDay: [Int: Bool] = [:]
+        for p in deduped {
+            let key = DayDirection(index: p.index, direction: p.direction)
+            var set = familiesByDay[key] ?? Set<TradePointFamily>()
+            set.insert(p.family)
+            familiesByDay[key] = set
+            if let adx = p.evidence["adx"], adx < 25 {
+                rangingByDay[p.index] = true
+            }
+        }
+
+        let regime = gates.regime
         var fused: [TradePointSignal] = []
         for var p in deduped {
-            let familyCount = familiesByIndex[p.index]?.count ?? 0
-            if familyCount >= 2, p.kind != .confirmedReversal {
+            let key = DayDirection(index: p.index, direction: p.direction)
+            let families = familiesByDay[key] ?? Set<TradePointFamily>()
+            let ranging = gates.rangingRegime || (rangingByDay[p.index] ?? false)
+            var score = 0.0
+            var countedFamilies = 0
+            for family in families {
+                if family == .meanReversion, !ranging { continue }
+                score += family.confluenceWeight
+                countedFamilies += 1
+            }
+            p.confluenceScore = min(100, score)
+            p.regime = regime
+            if countedFamilies >= 2, p.confluenceScore >= regime.strongThreshold,
+               p.kind != .confirmedReversal {
                 p.isStrong = true
             }
-            if gates.vetoBuys, p.direction == .buy {
+            if regime == .red, p.direction == .buy {
                 p.isVetoed = true
                 p.isStrong = false
-                p.gateNote = "指数走弱且市场宽度恶化，环境门控否决，仅观察"
+                p.gateNote = "RED 退潮制度：指数走弱且市场宽度恶化，买点只观察"
+            } else if regime == .amber, p.direction == .buy {
+                p.gateNote = "AMBER 谨慎制度：强信号门槛 75 分，仓位提示减半（观察口径）"
             }
             fused.append(p)
         }

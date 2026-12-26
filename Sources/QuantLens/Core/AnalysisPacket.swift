@@ -107,7 +107,8 @@ enum AnalysisPacket {
         for p in top {
             let rText = String(format: "%.1f", p.rMultiple)
             let strengthText = String(format: "%.0f", p.strength)
-            var line = "\(Fmt.date(p.date)) \(p.direction.shortLabel) \(p.kind.code) \(p.kind.label) @\(Fmt.price(p.price))，止损 \(Fmt.price(p.stopLoss))，目标 \(Fmt.price(p.target))，\(rText)R，强度 \(strengthText)"
+            let confluenceText = String(format: "%.0f", p.confluenceScore)
+            var line = "\(Fmt.date(p.date)) \(p.direction.shortLabel) \(p.kind.code) \(p.kind.label) @\(Fmt.price(p.price))，止损 \(Fmt.price(p.stopLoss))，目标 \(Fmt.price(p.target))，\(rText)R，强度 \(strengthText)，汇合度 \(confluenceText)（不是胜率），制度 \(p.regime.label)"
             if p.isStrong { line += "（强）" }
             if p.isVetoed { line += "（环境否决）" }
             if !p.sizeNote.isEmpty { line += "，\(p.sizeNote)" }

@@ -24,8 +24,12 @@ enum SignalExplainer {
         if p.isVetoed, !p.gateNote.isEmpty {
             parts.append("\(p.gateNote)。")
         }
+        if p.confluenceScore > 0 {
+            let scoreText = String(format: "%.0f", p.confluenceScore)
+            parts.append("汇合度 \(scoreText) 分（家族封顶权重和，不是胜率），市场制度 \(p.regime.label)。")
+        }
         if p.isStrong {
-            parts.append("多族信号同日共振，强度标记为强。")
+            parts.append("多族信号同日共振且汇合度过制度门槛，强度标记为强。")
         }
         return parts.joined(separator: "")
     }
@@ -89,6 +93,8 @@ enum LLMPromptBuilder {
             "atr": p.atr,
             "reason": p.reason,
             "isStrong": p.isStrong,
+            "confluenceScore": p.confluenceScore,
+            "regime": p.regime.rawValue,
         ]
         if !p.sizeNote.isEmpty { dict["sizeNote"] = p.sizeNote }
         for (key, value) in p.evidence {

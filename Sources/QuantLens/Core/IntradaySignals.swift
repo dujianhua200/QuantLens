@@ -56,6 +56,7 @@ enum IntradayTriggerKind: String, Hashable, CaseIterable {
     case avgLineBreakout   // 均价线上横盘突破
     case volumePriceAccel  // 量价齐升加速
     case lateRush          // 尾盘抢筹
+    case orbBreakout       // 开盘区间突破（ORB 隔夜版）
 
     var label: String {
         switch self {
@@ -70,6 +71,7 @@ enum IntradayTriggerKind: String, Hashable, CaseIterable {
         case .avgLineBreakout: return "横盘突破"
         case .volumePriceAccel: return "量价加速"
         case .lateRush: return "尾盘抢筹"
+        case .orbBreakout: return "开盘区间突破"
         }
     }
 
@@ -77,7 +79,7 @@ enum IntradayTriggerKind: String, Hashable, CaseIterable {
         switch self {
         case .dipToAverage, .breakoutHigh, .volumeSurge: return .buy
         case .belowAverageWeak, .stalledHigh, .breakdownLow: return .sell
-        case .panicVReversal, .secondDipHigher, .avgLineBreakout, .volumePriceAccel, .lateRush: return .buy
+        case .panicVReversal, .secondDipHigher, .avgLineBreakout, .volumePriceAccel, .lateRush, .orbBreakout: return .buy
         }
     }
 
@@ -87,7 +89,7 @@ enum IntradayTriggerKind: String, Hashable, CaseIterable {
         case .dipToAverage, .belowAverageWeak, .breakdownLow: return .fear
         case .panicVReversal, .secondDipHigher: return .fear
         case .breakoutHigh, .volumeSurge, .stalledHigh: return .greed
-        case .volumePriceAccel, .lateRush: return .greed
+        case .volumePriceAccel, .lateRush, .orbBreakout: return .greed
         case .avgLineBreakout: return .neutral
         }
     }
@@ -124,7 +126,9 @@ struct IntradayTrigger: Hashable {
 enum IntradaySignals {
 
     /// 评估最新分时点上的全部触发，按强度降序返回。
-    static func evaluate(intraday: IntradayData) -> [IntradayTrigger] {
+    /// `dailyATR` 为日线 ATR（可选）：ORB 区间宽度过滤优先用 0.3~1.5×ATR，
+    /// 拿不到时退回区间占价比近似（见 ORB 段注释）。
+    static func evaluate(intraday: IntradayData, dailyATR: Double? = nil) -> [IntradayTrigger] {
         let pts = intraday.points
         let prev = intraday.previousClose
         guard pts.count >= 10, prev > 0 else { return [] }
@@ -468,7 +472,106 @@ enum IntradaySignals {
             }
         }
 
+        // ── 买 9：开盘区间突破（ORB 改隔夜版）──
+        // 区间 = 9:30–10:00 高低点；10:00 后连续 5 分钟收在区间高点上方
+        // （5 分钟收盘站上的逐分钟近似）+ 放量（近 5 分钟量比 ≥1.5，
+        // 与突破新高同口径）+ 现价在均价线（VWAP）上方才触发；
+        // 只报当日第一次突破（第一次站稳后跌回区间，再突破不报）；
+        // 11:00 后不新开。区间过宽/过窄跳过：有日线 ATR 时用
+        // 0.3~1.5×ATR，否则用区间占价比 0.4%~3.0% 近似
+        // （ATR 典型约 2% 时两者大体对应，口径只是近似）。
+        // T+1 下当日买入不能卖出，按隔夜跳空风险理解，理由中注明。
+        // 注：ORB 独立复现证据弱，严量能过滤、仅作观察。
+        if let trigger = orbTrigger(pts: pts, lastIdx: lastIdx,
+                                    vol5: vol5, dailyATR: dailyATR) {
+            out.append(trigger)
+        }
+
         return out.sorted { $0.strength > $1.strength }
+    }
+
+    /// 北京时间分钟数（9:30 = 570）。
+    private static func minuteOfDay(_ date: Date) -> Int {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let comp = cal.dateComponents([.hour, .minute], from: date)
+        return (comp.hour ?? 0) * 60 + (comp.minute ?? 0)
+    }
+
+    /// ORB 隔夜版判定（纯函数，口径见 evaluate 内注释）。
+    private static func orbTrigger(pts: [IntradayPoint], lastIdx: Int,
+                                   vol5: Double, dailyATR: Double?) -> IntradayTrigger? {
+        let last = pts[lastIdx]
+        let lastMinute = minuteOfDay(last.time)
+        // 10:00 后才评估，11:00 后不新开
+        guard lastMinute >= 600, lastMinute < 660 else { return nil }
+        guard last.price > last.avgPrice else { return nil }
+        guard vol5 >= 1.5 else { return nil }
+
+        // 开盘区间 9:30–10:00：样本不足（数据缺早上）不评估
+        var rangeHigh = 0.0
+        var rangeLow = Double.greatestFiniteMagnitude
+        var rangeCount = 0
+        var firstRangeMinute = Int.max
+        for p in pts {
+            let m = minuteOfDay(p.time)
+            if m < 570 || m >= 600 { continue }
+            rangeCount += 1
+            if m < firstRangeMinute { firstRangeMinute = m }
+            if p.price > rangeHigh { rangeHigh = p.price }
+            if p.price < rangeLow { rangeLow = p.price }
+        }
+        guard rangeCount >= 15, firstRangeMinute <= 575 else { return nil }
+        guard rangeHigh > rangeLow, rangeLow > 0 else { return nil }
+
+        // 区间宽度过滤
+        let width = rangeHigh - rangeLow
+        if let atr = dailyATR, atr > 0 {
+            guard width >= 0.3 * atr, width <= 1.5 * atr else { return nil }
+        } else {
+            let mid = (rangeHigh + rangeLow) / 2
+            let widthPct = width / mid
+            guard widthPct >= 0.004, widthPct <= 0.03 else { return nil }
+        }
+
+        // 连续 5 分钟收在区间高点上方（含当前分钟）
+        guard lastIdx >= 4 else { return nil }
+        for i in (lastIdx - 4)...lastIdx {
+            if pts[i].price <= rangeHigh { return nil }
+        }
+
+        // 只报当日第一次：10:00 后若已有一次站稳（连续 5 分钟在上方）
+        // 且其后跌回区间高点下方，当前这次是第二次突破，不报。
+        var sustainedRun = 0
+        var hadEpisode = false
+        var i = 0
+        while i < lastIdx - 4 {
+            let m = minuteOfDay(pts[i].time)
+            if m < 600 {
+                i += 1
+                continue
+            }
+            if pts[i].price > rangeHigh {
+                sustainedRun += 1
+                if sustainedRun >= 5 { hadEpisode = true }
+            } else {
+                if hadEpisode { return nil }
+                sustainedRun = 0
+            }
+            i += 1
+        }
+
+        var strength = 68.0
+        if vol5 >= 2.0 { strength += 5 }
+        let reason = "开盘区间 \(Fmt.price(rangeLow))–\(Fmt.price(rangeHigh))，"
+            + "10:00 后连续 5 分钟站上区间高点，放量 \(Fmt.price(vol5)) 倍且在均价线上方；"
+            + "T+1 当日不能卖出，隔夜跳空风险自担，止损参考区间中点 "
+            + "\(Fmt.price((rangeHigh + rangeLow) / 2))"
+        return IntradayTrigger(
+            kind: .orbBreakout, direction: .buy,
+            price: last.price, time: last.time, index: lastIdx,
+            strength: min(strength, 85), reason: reason
+        )
     }
 }
 

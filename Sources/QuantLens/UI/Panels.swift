@@ -605,7 +605,21 @@ final class SignalDetailPanel: PanelBase {
                     price: Double, detail: String, reason: String, strong: Bool, vetoed: Bool)] = []
         for p in a.tradePoints {
             let rText = String(format: "%.1f", p.rMultiple)
-            let detail = "止损 \(Fmt.price(p.stopLoss)) · 目标 \(Fmt.price(p.target)) · \(rText)R"
+            let confluenceText = String(format: "%.0f", p.confluenceScore)
+            var detail = "止损 \(Fmt.price(p.stopLoss)) · 目标 \(Fmt.price(p.target)) · \(rText)R"
+            detail += " · 汇合度 \(confluenceText)（不是胜率）· \(p.regime.label)"
+            if p.direction == .buy {
+                let sizing = PositionSizer.size(capital: app.positionCapital,
+                                                riskFraction: app.positionRiskPct / 100,
+                                                entry: p.price, stop: p.stopLoss,
+                                                regime: app.marketRegime)
+                if sizing.shares > 0 {
+                    detail += "\n观察仓位 \(sizing.shares) 股 · \(Fmt.money(sizing.amount)) 元"
+                    detail += " · 风险额 \(Fmt.money(sizing.riskAmount)) 元（观察口径，不是仓位建议）"
+                } else if !sizing.reason.isEmpty {
+                    detail += "\n观察仓位：\(sizing.reason)（观察口径，不是仓位建议）"
+                }
+            }
             rows.append((p.date, p.direction, p.kind.label, "日线", p.price, detail, p.reason,
                          p.isStrong, p.isVetoed))
         }

@@ -38,7 +38,8 @@ enum TradePointSource: String, Hashable {
 /// 来源：
 /// - 日线：`TradePointEngine` 的显式买卖点（含止损/目标/R 值）
 /// - 分时：来自 `IntradaySignals` 的触发
-/// 旧 `markers` 转译已废弃：新引擎直接产出带止损目标的买卖点。
+/// 旧四类评分穿越标记已废弃（设计 P0）：新引擎直接产出带止损目标的买卖点，
+/// 引擎无输出时返回空，不再回落到旧标记转译。
 struct TradePoint: Identifiable, Hashable {
     let id = UUID()
     var direction: TradeDirection
@@ -53,25 +54,14 @@ struct TradePoint: Identifiable, Hashable {
     var stopLoss: Double?
     var target: Double?
     var rMultiple: Double?
+    /// 汇合度 0~100（家族封顶权重和，不是胜率）
+    var confluenceScore: Double = 0
+    /// 融合时市场制度
+    var regime: MarketRegime = .green
     /// 多族共振标记
     var isStrong: Bool = false
     /// 环境门控否决标记
     var isVetoed: Bool = false
-
-    /// 从日线信号转译：买入/进场 → 买点，风险/撤退 → 卖点。
-    static func from(signal: TradingSignal) -> TradePoint {
-        let direction: TradeDirection =
-            (signal.kind == .buy || signal.kind == .accumulate) ? .buy : .sell
-        return TradePoint(
-            direction: direction,
-            price: signal.price,
-            date: signal.date,
-            reason: signal.reasons.first ?? signal.title,
-            kindLabel: signal.kind.label,
-            source: .daily,
-            score: signal.score
-        )
-    }
 
     /// 从新引擎买卖点转译：保留止损/目标/R 值与强/否决标记。
     static func from(tradePointSignal p: TradePointSignal) -> TradePoint {
@@ -86,6 +76,8 @@ struct TradePoint: Identifiable, Hashable {
             stopLoss: p.stopLoss,
             target: p.target,
             rMultiple: p.rMultiple,
+            confluenceScore: p.confluenceScore,
+            regime: p.regime,
             isStrong: p.isStrong,
             isVetoed: p.isVetoed
         )
@@ -105,20 +97,10 @@ struct TradePoint: Identifiable, Hashable {
     }
 
     /// 从一次日线分析中提取买卖点记录：新引擎买卖点按时间倒序。
-    /// 引擎无输出时回落到旧标记转译（保证扫描行不为空），但止损/目标为空。
     static func dailyPoints(from analysis: Analysis, limit: Int = 6) -> [TradePoint] {
         var out: [TradePoint] = []
         for p in analysis.tradePoints {
             out.append(TradePoint.from(tradePointSignal: p))
-        }
-        if out.isEmpty {
-            var seen = Set<String>()
-            for m in analysis.markers {
-                let k = "\(m.kind.rawValue)-\(m.date.timeIntervalSince1970)"
-                guard !seen.contains(k) else { continue }
-                seen.insert(k)
-                out.append(TradePoint.from(signal: m))
-            }
         }
         out.sort { $0.date > $1.date }
         return Array(out.prefix(limit))

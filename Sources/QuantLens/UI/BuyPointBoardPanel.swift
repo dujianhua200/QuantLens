@@ -197,7 +197,7 @@ final class BuyPointBoardPanel: PanelBase {
         // ---- 情绪温度计 ----
         if let snap = app.emotionSnapshot {
             let pc = phaseColor(snap.phase)
-            emotionTitleLabel.stringValue = "情绪 \(Fmt.price(snap.score, decimals: 0)) 分 · \(snap.phase.rawValue)"
+            emotionTitleLabel.stringValue = "情绪 \(Fmt.price(snap.score, decimals: 0)) 分 · \(snap.phase.rawValue) · 制度 \(app.marketRegime.label)"
             emotionTitleLabel.textColor = pc
             emotionSourceLabel.stringValue = snap.breadth.sourceLabel
             emotionBar.score = snap.score
@@ -208,7 +208,7 @@ final class BuyPointBoardPanel: PanelBase {
             emotionHintLabel.stringValue = "\(snap.phase.hint)；\(snap.phase.positionHint)"
             emotionHintLabel.isHidden = false
         } else {
-            emotionTitleLabel.stringValue = "情绪采集中…"
+            emotionTitleLabel.stringValue = "情绪采集中… · 制度 \(app.marketRegime.label)"
             emotionTitleLabel.textColor = Theme.textDim
             emotionSourceLabel.stringValue = ""
             emotionBar.score = 50

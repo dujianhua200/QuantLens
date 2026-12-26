@@ -410,6 +410,10 @@ final class AISettingsPanel: PanelBase {
     private let cloudResultLabel = L.label("", size: 8.5, color: Theme.textFaint)
     private let cloudKeyStateLabel = L.label("", size: 8.5, color: Theme.textFaint)
 
+    // 仓位观察口径设置：资金 + 单笔风险%，只做换算展示，不是仓位建议
+    private let capitalField = NSTextField()
+    private let riskPctField = NSTextField()
+
     init() {
         super.init(title: "AI 接入", icon: "sparkles")
         build()
@@ -526,6 +530,7 @@ final class AISettingsPanel: PanelBase {
 
         buildLocalLLMSection()
         buildCloudLLMSection()
+        buildPositionSection()
     }
 
     // MARK: - 本地模型（Ollama）区
@@ -826,6 +831,52 @@ final class AISettingsPanel: PanelBase {
             resultLabel.textColor = Theme.buy
         }
         enableSwitch.state = app.aiConfig.enabled ? .on : .off
+    }
+
+    // MARK: - 仓位观察口径区
+
+    private func buildPositionSection() {
+        let app = AppState.shared
+        let divider = L.label("仓位观察口径", size: 9, weight: .semibold, color: Theme.textDim)
+        addBody(divider)
+        divider.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+
+        capitalField.placeholderString = "100000"
+        capitalField.font = Fonts.mono(9.5)
+        capitalField.isBordered = true
+        capitalField.bezelStyle = .roundedBezel
+        capitalField.focusRingType = .none
+        capitalField.stringValue = String(format: "%.0f", app.positionCapital)
+        capitalField.translatesAutoresizingMaskIntoConstraints = false
+        capitalField.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        capitalField.target = self
+        capitalField.action = #selector(savePosition)
+        addField("观察资金(元)", capitalField)
+
+        riskPctField.placeholderString = "1"
+        riskPctField.font = Fonts.mono(9.5)
+        riskPctField.isBordered = true
+        riskPctField.bezelStyle = .roundedBezel
+        riskPctField.focusRingType = .none
+        riskPctField.stringValue = String(format: "%g", app.positionRiskPct)
+        riskPctField.translatesAutoresizingMaskIntoConstraints = false
+        riskPctField.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        riskPctField.target = self
+        riskPctField.action = #selector(savePosition)
+        addField("单笔风险%", riskPctField)
+
+        let hint = L.wrapped("按固定分数法换算观察股数（AMBER 制度减半、RED 只观察），"
+            + "显示在信号面板买点行。观察口径，不是仓位建议。",
+            size: 8, color: Theme.textFaint)
+        hint.preferredMaxLayoutWidth = 270
+        addBody(hint)
+        hint.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+    }
+
+    @objc private func savePosition() {
+        let capital = Double(capitalField.stringValue) ?? 0
+        let riskPct = Double(riskPctField.stringValue) ?? 0
+        AppState.shared.savePositionSettings(capital: capital, riskPct: riskPct)
     }
 
     private func addField(_ label: String, _ field: NSTextField) {
@@ -1351,7 +1402,7 @@ final class MainWindow: NSWindowController {
     private func refreshChart() {
         let app = AppState.shared
         guard let analysis = app.analysis else {
-            chart.update(context: nil, markers: [], levels: [], intraday: app.period.isIntraday)
+            chart.update(context: nil, levels: [], intraday: app.period.isIntraday)
             return
         }
         chart.showMA = app.showMA
@@ -1360,7 +1411,6 @@ final class MainWindow: NSWindowController {
         chart.showMarkers = app.showMarkers
         chart.subIndicator = app.subIndicator
         chart.update(context: analysis.context,
-                     markers: analysis.markers,
                      levels: analysis.context.levels,
                      intraday: app.period.isIntraday,
                      tradePoints: analysis.tradePoints,

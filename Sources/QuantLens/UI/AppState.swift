@@ -48,6 +48,32 @@ final class AppState {
     private(set) var data: StockData?
     private(set) var analysis: Analysis?
     private(set) var backtest: [BacktestResult] = []
+    /// 当前标的检测器 Walk-forward 回测（仅日线周期计算，单票历史回放）
+    private(set) var detectorBacktest: DetectorBacktest.Result?
+
+    // MARK: - 仓位观察口径设置（UserDefaults 持久化）
+
+    /// 观察资金（元），默认 10 万。仅用于仓位观察口径换算，不是仓位建议。
+    private(set) var positionCapital: Double = 100_000
+    /// 单笔风险百分比（1 = 1%），默认 1。
+    private(set) var positionRiskPct: Double = 1.0
+
+    func loadPositionSettings() {
+        let defaults = UserDefaults.standard
+        let capital = defaults.double(forKey: "QuantLens.position.capital")
+        if capital > 0 { positionCapital = capital }
+        let risk = defaults.double(forKey: "QuantLens.position.riskPct")
+        if risk > 0 { positionRiskPct = risk }
+    }
+
+    func savePositionSettings(capital: Double, riskPct: Double) {
+        if capital > 0 { positionCapital = capital }
+        if riskPct > 0 { positionRiskPct = riskPct }
+        let defaults = UserDefaults.standard
+        defaults.set(positionCapital, forKey: "QuantLens.position.capital")
+        defaults.set(positionRiskPct, forKey: "QuantLens.position.riskPct")
+        notifyData()
+    }
     private(set) var quotes: [String: Quote] = [:]
 
     // 盘中数据
@@ -168,12 +194,21 @@ final class AppState {
 
     /// 上证指数趋势（门控输入之一）。每天最多刷新一次，失败时保持未知（门控放行）。
     private(set) var indexTrend: IndexTrendState = .unknown
+    /// 指数震荡制度近似：指数 ADX(14) < 25（与指数趋势同批刷新）。
+    private(set) var indexRanging: Bool = false
     private var indexTrendDate: Date?
 
-    /// 当前门控输入：指数趋势（缓存）+ 市场宽度（情绪快照）。任一缺失即放行。
+    /// 当前门控输入：指数趋势 + 市场宽度 + 情绪相位 + 震荡近似。
+    /// 任一数据缺失即按放行处理（制度判定见 TradePointGates.regime）。
     var tradePointGates: TradePointGates {
-        TradePointGates(indexTrend: indexTrend, breadth: emotionSnapshot?.breadth)
+        TradePointGates(indexTrend: indexTrend,
+                        breadth: emotionSnapshot?.breadth,
+                        emotionPhase: emotionSnapshot?.phase,
+                        rangingRegime: indexRanging)
     }
+
+    /// 当前市场制度（GREEN/AMBER/RED），供 UI 标签与仓位观察口径使用。
+    var marketRegime: MarketRegime { tradePointGates.regime }
 
     /// 刷新指数趋势：拉上证指数日线算 MA20 状态。失败/数据不足时保持未知。
     func refreshIndexTrend() async {
@@ -183,6 +218,10 @@ final class AppState {
         let data = await MarketService.shared.load(security: indexSec, period: .day)
         guard data.candles.count >= 26 else { return }
         indexTrend = TradePointEngine.indexTrend(from: data.candles)
+        let adx = Indicators.adx(data.candles, period: 14)
+        if let lastADX = adx.value(data.candles.count - 1) {
+            indexRanging = lastADX < 25
+        }
         indexTrendDate = today
     }
 
@@ -212,6 +251,7 @@ final class AppState {
     var auctionPhase: AuctionPhase { AuctionScanner.phase() }
 
     private init() {
+        loadPositionSettings()
         loadWatchlist()
         if watchlist.isEmpty {
             watchlist = Self.defaultWatchlist
@@ -514,6 +554,13 @@ final class AppState {
         strategyResult = StrategySignals.evaluate(candles: result.candles)
         notify(Self.didChangeStrategy)
         backtest = BacktestEngine.runAll(ctx: a.context)
+        if p == .day {
+            let limit = EmotionEngine.limitPct(for: sec.symbol, market: sec.market)
+            detectorBacktest = DetectorBacktest.run(candles: result.candles,
+                                                    security: sec, limitUp: limit)
+        } else {
+            detectorBacktest = nil
+        }
 
         isLoading = false
         notifyData()
@@ -1509,11 +1556,20 @@ final class AppState {
             var resistance: Double?
             var grade: ScanGrade?
             var opportunity: Double?
+            var dailyATR: Double?
         }
+        // ORB 区间宽度过滤优先用日线 ATR：只有当前标的的分析在手边，
+        // 其余标的传 nil，引擎退回区间占价比近似（不编造 ATR）。
+        var currentATR: Double?
+        if let a = analysis {
+            currentATR = a.context.atr.value(a.context.lastIndex)
+        }
+        let currentID = selected?.id
         let jobs = targets.map { sec -> Job in
             let d = dailyByID[sec.id]
+            let atr = sec.id == currentID ? currentATR : nil
             return Job(security: sec, support: d?.support, resistance: d?.resistance,
-                       grade: d?.grade, opportunity: d?.opportunityScore)
+                       grade: d?.grade, opportunity: d?.opportunityScore, dailyATR: atr)
         }
 
         var entries: [BuyPointEntry] = []
@@ -1524,7 +1580,7 @@ final class AppState {
                     group.addTask {
                         guard let d = try? await IntradayService.shared.intraday(security: job.security),
                               d.points.count >= 10 else { return nil }
-                        let triggers = IntradaySignals.evaluate(intraday: d)
+                        let triggers = IntradaySignals.evaluate(intraday: d, dailyATR: job.dailyATR)
                         guard let top = triggers.first else { return nil }
                         let levels = IntradayLevels.compute(
                             intraday: d,

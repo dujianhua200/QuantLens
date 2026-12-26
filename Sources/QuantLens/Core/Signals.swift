@@ -488,7 +488,7 @@ enum SignalEngine {
         let scale = period.isIntraday ? 1.0 : (period == .day ? 1.0 : (period == .week ? 1.6 : 2.2))
         let ctx = MarketContext.build(from: data, extraPeriodScale: period.isIntraday ? 1.0 : scale)
         guard ctx.count >= 40 else {
-            return Analysis(context: ctx, signals: [], markers: [], summary: "K线数量不足，无法分析（需要至少40根）", eval: BarEvaluation())
+            return Analysis(context: ctx, signals: [], summary: "K线数量不足，无法分析（需要至少40根）", eval: BarEvaluation())
         }
 
         let eval = evaluate(ctx, at: ctx.lastIndex)
@@ -514,61 +514,17 @@ enum SignalEngine {
         }
         signals.sort { $0.kind.priority < $1.kind.priority }
 
-        // 历史标记（用于图上打点）
-        //
-        // 采用「事件触发」而非「分数峰值」：只在评分自下向上穿越阈值的那一刻打点。
-        // 分数峰值法在评分平台期会逐根通过判定，导致满屏标记；事件法天然稀疏。
-        let markThreshold = 70.0
-        let cooldown = period.isIntraday ? 18 : (period == .day ? 8 : 5)
-        var markers: [TradingSignal] = []
-        var lastMarked: [SignalKind: Int] = [:]
-        var armed: [SignalKind: Bool] = [:]
-        for kind in SignalKind.allCases { armed[kind] = false }
-
-        // 预计算全序列评分，避免 O(n²) 重复评估
+        // 显式买卖点引擎：图上打点与面板列表的唯一来源。
+        // 旧四类评分穿越标记（70 分上穿 + 58 回落武装 + 冷却）已按设计 P0 废弃：
+        // 实测评分几乎到不了 70，图上长期为空。四类评分本身保留（面板/榜单在用），
+        // 只摘除图上打点通道，不再计算、不再传递旧标记。
         let from = max(40, ctx.count - 260)
-        var scores: [Int: [SignalKind: Double]] = [:]
-        for i in from..<ctx.count {
-            let ev = evaluate(ctx, at: i)
-            var row: [SignalKind: Double] = [:]
-            for kind in SignalKind.allCases { row[kind] = ev.bundle(for: kind).score }
-            scores[i] = row
-        }
-
-        for i in from..<ctx.count {
-            guard let row = scores[i] else { continue }
-            for kind in SignalKind.allCases {
-                let s = row[kind] ?? 0
-                // 回落则重新武装，等待下一次上穿
-                if s < markThreshold - 12 {
-                    armed[kind] = true
-                    continue
-                }
-                guard armed[kind] == true, s >= markThreshold else { continue }
-                if let prev = lastMarked[kind], i - prev < cooldown { continue }
-                let ev = evaluate(ctx, at: i).bundle(for: kind)
-                markers.append(TradingSignal(
-                    kind: kind,
-                    score: s,
-                    title: ev.reasons.first ?? kind.label,
-                    reasons: ev.reasons,
-                    price: ctx.candles[i].close,
-                    date: ctx.candles[i].date,
-                    period: period
-                ))
-                lastMarked[kind] = i
-                armed[kind] = false
-            }
-        }
-
-        // 显式买卖点引擎：替换旧标记系统作为图上打点与面板列表的主来源。
-        // 旧 markers 保留计算（扫描/回测仍引用），但图上优先画买卖点。
         let engineResult = TradePointEngine.evaluateAll(
             ctx: ctx, from: from, limitUp: data.security.market.limitUp, gates: gates
         )
 
         let summary = makeSummary(ctx: ctx, eval: eval, signals: signals)
-        return Analysis(context: ctx, signals: signals, markers: markers, summary: summary, eval: eval,
+        return Analysis(context: ctx, signals: signals, summary: summary, eval: eval,
                         fearSignals: fearSignals,
                         tradePoints: engineResult.points,
                         fearHistory: engineResult.fearHistory)
@@ -611,7 +567,6 @@ enum SignalEngine {
 struct Analysis {
     var context: MarketContext
     var signals: [TradingSignal]
-    var markers: [TradingSignal]
     var summary: String
     var eval: BarEvaluation
     /// 恐惧/贪婪日线信号（独立于四类信号，供信号面板与机会榜展示）

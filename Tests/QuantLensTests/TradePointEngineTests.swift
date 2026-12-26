@@ -284,17 +284,125 @@ struct TradePointEngineTests {
         #expect(fused[1].index == 15)
     }
 
-    @Test("融合：同日 ≥2 族标强，B6 永不标强")
+    @Test("融合：汇合度封顶计分，≥2 族且过 GREEN 门槛 60 才标强，B6 永不标强")
     func fuseConfluence() {
+        // 趋势 35 + 动量 25 = 60，恰过 GREEN 门槛
         let p1 = makePoint(index: 20, kind: .rangeBreakout)
         let p2 = makePoint(index: 20, kind: .momentumSurge)
+        // 回踩 15 + 反包 10 = 25，未过门槛；B6 本身永不标强
         let p3 = makePoint(index: 21, kind: .confirmedReversal)
         let p4 = makePoint(index: 21, kind: .maPullback)
         let fused = TradePointEngine.fuse([p1, p2, p3, p4], gates: .unknown)
+        #expect(fused[0].confluenceScore == 60)
         #expect(fused[0].isStrong)
         #expect(fused[1].isStrong)
+        #expect(fused[2].confluenceScore == 25)
         #expect(!fused[2].isStrong)
-        #expect(fused[3].isStrong)
+        #expect(!fused[3].isStrong)
+        #expect(fused[0].regime == .green)
+    }
+
+    @Test("融合：B6 汇合度可过门槛但永不标强，同日其他族可标强")
+    func fuseB6NeverStrong() {
+        let p1 = makePoint(index: 20, kind: .confirmedReversal)
+        let p2 = makePoint(index: 20, kind: .rangeBreakout)
+        let p3 = makePoint(index: 20, kind: .momentumSurge)
+        let fused = TradePointEngine.fuse([p1, p2, p3], gates: .unknown)
+        #expect(fused[0].confluenceScore == 70)
+        #expect(!fused[0].isStrong)
+        #expect(fused[1].isStrong)
+        #expect(fused[2].isStrong)
+    }
+
+    @Test("融合：卖向单独计分，买卖同日互不印证")
+    func fuseSellConfluence() {
+        // S1 趋势 35 + S3 派发 35 = 70，过 GREEN 门槛
+        let s1 = makePoint(index: 20, kind: .trendBreakdown)
+        let s3 = makePoint(index: 20, kind: .supportBreak)
+        let fused = TradePointEngine.fuse([s1, s3], gates: .unknown)
+        #expect(fused[0].confluenceScore == 70)
+        #expect(fused[0].isStrong)
+        #expect(fused[1].isStrong)
+        // 买趋势 + 卖派发同日：各自只有一族 35 分，都不标强
+        let buy = makePoint(index: 30, kind: .rangeBreakout)
+        let sell = makePoint(index: 30, kind: .supportBreak)
+        let mixed = TradePointEngine.fuse([buy, sell], gates: .unknown)
+        #expect(mixed[0].confluenceScore == 35)
+        #expect(!mixed[0].isStrong)
+        #expect(mixed[1].confluenceScore == 35)
+        #expect(!mixed[1].isStrong)
+    }
+
+    @Test("融合：均值回归家族仅震荡制度计入")
+    func fuseMeanReversionRangingOnly() {
+        let trend = makePoint(index: 20, kind: .rangeBreakout)
+        var b7 = makePoint(index: 20, kind: .meanReversion)
+        // 无震荡证据：均值回归不计分，只剩趋势 35
+        let fused = TradePointEngine.fuse([trend, b7], gates: .unknown)
+        #expect(fused[0].confluenceScore == 35)
+        // B7 自身 ADX 证据 <25：计入，35 + 10 = 45
+        b7.evidence = ["adx": 20]
+        let fused2 = TradePointEngine.fuse([trend, b7], gates: .unknown)
+        #expect(fused2[0].confluenceScore == 45)
+        // 制度震荡标记同样计入
+        var gates = TradePointGates.unknown
+        gates.rangingRegime = true
+        let b7Plain = makePoint(index: 20, kind: .meanReversion)
+        let fused3 = TradePointEngine.fuse([trend, b7Plain], gates: gates)
+        #expect(fused3[0].confluenceScore == 45)
+    }
+
+    @Test("制度：GREEN/AMBER/RED 判定与数据缺失放行")
+    func regimeClassification() {
+        #expect(TradePointGates.unknown.regime == .green)
+        // 指数走弱但无宽度：AMBER，不否决
+        let bearishOnly = TradePointGates(indexTrend: .bearish, breadth: nil)
+        #expect(bearishOnly.regime == .amber)
+        #expect(!bearishOnly.vetoBuys)
+        // 宽度上涨占比 40%：AMBER
+        let weakBreadth = MarketBreadth(total: 100, advancing: 40, declining: 60,
+                                        sourceLabel: "测试")
+        let amberBreadth = TradePointGates(indexTrend: .bullish, breadth: weakBreadth)
+        #expect(amberBreadth.regime == .amber)
+        // 情绪退潮 / 冰点：AMBER
+        var ebb = TradePointGates.unknown
+        ebb.emotionPhase = .ebb
+        #expect(ebb.regime == .amber)
+        var ice = TradePointGates.unknown
+        ice.emotionPhase = .ice
+        #expect(ice.regime == .amber)
+        // 指数走弱 + 宽度恶化：RED 且否决
+        let badBreadth = MarketBreadth(total: 100, advancing: 20, declining: 80,
+                                       sourceLabel: "测试")
+        let red = TradePointGates(indexTrend: .bearish, breadth: badBreadth)
+        #expect(red.regime == .red)
+        #expect(red.vetoBuys)
+        // 宽度样本太小不参与判定：不误拦
+        let tinyBreadth = MarketBreadth(total: 10, advancing: 1, declining: 9,
+                                        sourceLabel: "测试")
+        let tiny = TradePointGates(indexTrend: .bullish, breadth: tinyBreadth)
+        #expect(tiny.regime == .green)
+        let tinyBearish = TradePointGates(indexTrend: .bearish, breadth: tinyBreadth)
+        #expect(tinyBearish.regime == .amber)
+    }
+
+    @Test("制度：AMBER 门槛 75 分，60 分不标强并备注减半；75 分标强")
+    func amberThreshold() {
+        var gates = TradePointGates.unknown
+        gates.emotionPhase = .ebb
+        let p1 = makePoint(index: 20, kind: .rangeBreakout)
+        let p2 = makePoint(index: 20, kind: .momentumSurge)
+        let fused = TradePointEngine.fuse([p1, p2], gates: gates)
+        #expect(fused[0].confluenceScore == 60)
+        #expect(!fused[0].isStrong)
+        #expect(fused[0].regime == .amber)
+        #expect(fused[0].gateNote.contains("AMBER"))
+        #expect(!fused[0].isVetoed)
+        // 趋势 + 动量 + 回踩 = 75，恰过 AMBER 门槛
+        let p3 = makePoint(index: 20, kind: .maPullback)
+        let fused2 = TradePointEngine.fuse([p1, p2, p3], gates: gates)
+        #expect(fused2[0].confluenceScore == 75)
+        #expect(fused2[0].isStrong)
     }
 
     @Test("门控：指数走熊 + 宽度恶化否决买点、卖点不受影响；数据缺失放行")

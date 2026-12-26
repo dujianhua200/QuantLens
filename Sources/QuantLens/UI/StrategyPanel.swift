@@ -8,6 +8,10 @@ final class StrategyPanel: PanelBase {
     private let body = FlippedStackView()
     private var rows: [StrategyRow] = []
     private let statusLabel = L.label("", size: 8, color: Theme.textFaint)
+    private let detectorTitleLabel = L.label("检测器回测（单票 Walk-forward）",
+                                             size: 8.5, weight: .semibold, color: Theme.textDim)
+    private let detectorBodyLabel = L.wrapped("", size: 8, color: Theme.textDim)
+    private var dataObserver: NSObjectProtocol?
     private let backtestButton = NSButton()
 
     private let maxRows = 7
@@ -46,10 +50,21 @@ final class StrategyPanel: PanelBase {
         addBody(statusLabel)
         statusLabel.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
 
+        addBody(detectorTitleLabel)
+        detectorTitleLabel.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        detectorBodyLabel.preferredMaxLayoutWidth = 270
+        addBody(detectorBodyLabel)
+        detectorBodyLabel.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+
         observer = NotificationCenter.default.addObserver(
             forName: AppState.didChangeStrategy, object: nil, queue: .main
         ) { [weak self] _ in
             self?.reload()
+        }
+        dataObserver = NotificationCenter.default.addObserver(
+            forName: AppState.didChangeData, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.reloadDetectorBacktest()
         }
         reload()
     }
@@ -58,9 +73,63 @@ final class StrategyPanel: PanelBase {
 
     deinit {
         if let o = observer { NotificationCenter.default.removeObserver(o) }
+        if let o = dataObserver { NotificationCenter.default.removeObserver(o) }
+    }
+
+    // MARK: - 检测器回测区
+
+    private func reloadDetectorBacktest() {
+        let app = AppState.shared
+        guard let result = app.detectorBacktest else {
+            detectorBodyLabel.stringValue = "切到日线周期后显示当前标的的检测器回放成绩。"
+            return
+        }
+        var lines: [String] = []
+        lines.append(segmentLine(name: "样本内（前 70%）", stats: result.inSample.overall))
+        lines.append(segmentLine(name: "样本外（后 30%）", stats: result.outOfSample.overall))
+        // 按形态：样本外有信号优先展示样本外，否则样本内并注明
+        var kindLines: [String] = []
+        for kind in TradePointKind.allCases where kind.direction == .buy {
+            let outStats = result.outOfSample.byKind[kind]
+            let inStats = result.inSample.byKind[kind]
+            if let outStats, outStats.signalCount > 0 {
+                kindLines.append(kindLine(kind: kind, segment: "外", stats: outStats))
+            } else if let inStats, inStats.signalCount > 0 {
+                kindLines.append(kindLine(kind: kind, segment: "内", stats: inStats))
+            }
+        }
+        lines.append(contentsOf: kindLines.prefix(7))
+        lines.append("单票历史回放，样本量小；\(DetectorBacktest.costAssumptionText)；"
+            + "T+1、涨停买不到、跌停卖不掉已建模，卖点作退出触发；"
+            + "未经全市场验证，不构成收益承诺。")
+        detectorBodyLabel.stringValue = lines.joined(separator: "\n")
+    }
+
+    private func segmentLine(name: String, stats: DetectorBacktest.Stats) -> String {
+        let winText = String(format: "%.0f", stats.winRate * 100)
+        let expText = String(format: "%+.2f", stats.expectancyR)
+        let holdText = String(format: "%.1f", stats.avgHoldDays)
+        return "\(name)：信号 \(stats.signalCount) · 成交 \(stats.filledCount)"
+            + " · 未成交 \(stats.unfilledCount) · 胜率 \(winText)%"
+            + " · 期望 \(expText)R · 利润因子 \(profitFactorText(stats.profitFactor))"
+            + " · 均持 \(holdText) 天"
+    }
+
+    private func kindLine(kind: TradePointKind, segment: String,
+                          stats: DetectorBacktest.Stats) -> String {
+        let winText = String(format: "%.0f", stats.winRate * 100)
+        let expText = String(format: "%+.2f", stats.expectancyR)
+        return "\(kind.code) \(kind.label)（\(segment)）：信号 \(stats.signalCount)"
+            + " · 成交 \(stats.filledCount) · 胜率 \(winText)% · 期望 \(expText)R"
+    }
+
+    private func profitFactorText(_ value: Double) -> String {
+        if value.isInfinite { return "∞（无亏损笔）" }
+        return String(format: "%.2f", value)
     }
 
     private func reload() {
+        reloadDetectorBacktest()
         let app = AppState.shared
 
         if app.isBacktesting {

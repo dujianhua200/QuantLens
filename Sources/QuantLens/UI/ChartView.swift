@@ -9,7 +9,6 @@ final class ChartView: NSView {
 
     // 数据
     private var ctx: MarketContext?
-    private var markers: [TradingSignal] = []
     private var levels: [PriceLevel] = []
     private var tradePoints: [TradePointSignal] = []
     private var fearHistory: [FearSignal] = []
@@ -60,10 +59,9 @@ final class ChartView: NSView {
 
     // MARK: - 数据注入
 
-    func update(context: MarketContext?, markers: [TradingSignal], levels: [PriceLevel], intraday: Bool,
+    func update(context: MarketContext?, levels: [PriceLevel], intraday: Bool,
                 tradePoints: [TradePointSignal] = [], fearHistory: [FearSignal] = []) {
         self.ctx = context
-        self.markers = markers
         self.levels = levels
         self.tradePoints = tradePoints
         self.fearHistory = fearHistory
@@ -288,9 +286,8 @@ final class ChartView: NSView {
             drawSeries(g, values: ctx.ma60, pr: pr, color: Theme.ma60.alpha(0.95), width: 1.0)
         }
 
-        // 信号标记：旧四类评分标记 + 新买卖点 + 恐惧/贪婪历史
+        // 信号标记：显式买卖点 + 恐惧/贪婪历史（旧评分穿越标记已废弃，不再绘制）
         if showMarkers {
-            drawMarkers(g, ctx: ctx, pr: pr)
             drawTradePoints(g, ctx: ctx, pr: pr)
             drawFearHistory(g, ctx: ctx, pr: pr)
         }
@@ -346,59 +343,6 @@ final class ChartView: NSView {
         }
         g.strokePath()
         g.setLineDash(phase: 0, lengths: [])
-    }
-
-    private func drawMarkers(_ g: CGContext, ctx: MarketContext, pr: (lo: Double, hi: Double)) {
-        // 按日期索引
-        var byIndex: [Int: [TradingSignal]] = [:]
-        var dateToIndex: [Date: Int] = [:]
-        for i in barRange { dateToIndex[ctx.candles[i].date] = i }
-        for m in markers {
-            if let idx = dateToIndex[m.date] { byIndex[idx, default: []].append(m) }
-        }
-
-        for (idx, signals) in byIndex {
-            let local = idx - barRange.lowerBound
-            guard local >= 0 else { continue }
-            let x = xFor(localIndex: local)
-            let c = ctx.candles[idx]
-            let sorted = signals.sorted { $0.score > $1.score }
-
-            var upSlot = 0
-            var downSlot = 0
-            for sig in sorted.prefix(2) {
-                let isBuySide = (sig.kind == .buy || sig.kind == .accumulate)
-                let color = Theme.color(for: sig.kind)
-                let size: CGFloat = 4.0
-                var y: CGFloat
-                if isBuySide {
-                    y = yFor(price: c.low, range: pr) + 7 + CGFloat(upSlot) * 9
-                    upSlot += 1
-                } else {
-                    y = yFor(price: c.high, range: pr) - 7 - CGFloat(downSlot) * 9
-                    downSlot += 1
-                }
-                // 三角形
-                g.setFillColor(color.alpha(0.95).cgColor)
-                g.beginPath()
-                if isBuySide {
-                    g.move(to: CGPoint(x: x, y: y - size))
-                    g.addLine(to: CGPoint(x: x - size * 0.85, y: y + size * 0.7))
-                    g.addLine(to: CGPoint(x: x + size * 0.85, y: y + size * 0.7))
-                } else {
-                    g.move(to: CGPoint(x: x, y: y + size))
-                    g.addLine(to: CGPoint(x: x - size * 0.85, y: y - size * 0.7))
-                    g.addLine(to: CGPoint(x: x + size * 0.85, y: y - size * 0.7))
-                }
-                g.closePath()
-                g.fillPath()
-
-                // 单字
-                let ch = sig.kind.shortLabel
-                g.drawText(ch, at: CGPoint(x: x, y: isBuySide ? y + size + 1 : y - size - 10),
-                           font: Fonts.ui(7, weight: .bold), color: color.alpha(0.9), align: .center)
-            }
-        }
     }
 
     /// 显式买卖点：买点红色上三角在最低价下方、卖点绿色下三角在最高价上方，
@@ -747,6 +691,31 @@ final class ChartView: NSView {
         }
         if let r = ctx.rsi14.value(index) {
             lines.append(("RSI14 \(Fmt.price(r, decimals: 1))", Theme.textDim))
+        }
+
+        // 悬停证据：该根 K 线有买卖点时追加形态/触发价/止损/目标/R/汇合度/制度
+        var hoverPoints: [TradePointSignal] = []
+        for p in tradePoints where p.date == c.date {
+            hoverPoints.append(p)
+        }
+        hoverPoints.sort { $0.strength > $1.strength }
+        for p in hoverPoints.prefix(2) {
+            let pointColor = p.direction == .buy ? Theme.up : Theme.down
+            lines.append(("\(p.kind.code) \(p.kind.label) 触发 \(Fmt.price(p.price))", pointColor))
+            let rText = String(format: "%.1f", p.rMultiple)
+            lines.append(("止损 \(Fmt.price(p.stopLoss)) 目标 \(Fmt.price(p.target)) \(rText)R", Theme.textDim))
+            if p.confluenceScore > 0 {
+                let scoreText = String(format: "%.0f", p.confluenceScore)
+                var line = "汇合度 \(scoreText)"
+                if p.isStrong { line += " 强" }
+                line += " · \(p.regime.label)"
+                lines.append((line, Theme.textDim))
+            }
+            if p.isVetoed {
+                lines.append(("RED 制度否决，仅观察", Theme.textFaint))
+            } else if p.regime == .amber, p.direction == .buy {
+                lines.append(("AMBER 谨慎，仓位提示减半", Theme.textFaint))
+            }
         }
 
         let padW: CGFloat = 6
