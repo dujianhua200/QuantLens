@@ -550,8 +550,11 @@ swift build               # 编译
 swift test                # 单元测试（确定性合成夹具，不联网）
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`，macOS 14 runner）：每次 push / PR 自动跑
-`swift build` + `swift test` + `./build_app.sh` 打包，并上传 `QuantLens.app` 产物（保留 7 天）。
+GitHub Actions（`.github/workflows/ci.yml`，macos-15 runner）：每次 push / PR 自动跑
+`swift build` + `swift test` + `bash build_app.sh` 打包 DMG，并上传 `QuantLens-macOS`
+产物（zip 内含 `QuantLens.dmg`，保留 7 天；下载路径：仓库 → Actions → 对应运行记录 →
+页面底部 Artifacts）。macOS runner 容量紧张时可能长时间排队甚至分配失败（非代码问题），
+在运行页点 Re-run jobs 或推新提交即可重触发。
 测试以 `@testable import` 引用可执行 target，不拆模块；`main.swift` 在测试构建中被排除。
 
 ### 为什么用 AppKit 而不是 SwiftUI
